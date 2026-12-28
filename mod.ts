@@ -1,3 +1,9 @@
+// declared before Store so Store's static block can initialize it without hitting TDZ
+let getFactoryEntryFromStore: (
+  store: Store<object>,
+  name: PropertyKey,
+) => FactoryEntry | undefined;
+
 /** A store which contains memoized instances. */
 export class Store<TServices extends object>
   implements Disposable, AsyncDisposable {
@@ -9,10 +15,6 @@ export class Store<TServices extends object>
     }
   >();
   readonly #factories: ReadonlyMap<PropertyKey, FactoryEntry>;
-  readonly #overrides: ReadonlyMap<
-    PropertyKey,
-    (store: Store<any>) => unknown
-  >;
   readonly #parent?: Store<object>;
 
   /** @ignore */
@@ -25,11 +27,9 @@ export class Store<TServices extends object>
       }
     >,
     parent: Store<object> | undefined,
-    overrides: ReadonlyMap<PropertyKey, (store: Store<any>) => unknown>,
   ) {
     this.#factories = factories;
     this.#parent = parent;
-    this.#overrides = overrides;
   }
 
   /**
@@ -69,8 +69,7 @@ export class Store<TServices extends object>
 
   /** Gets if the store has a service with the provided name. */
   has<TName extends keyof TServices>(name: TName): boolean {
-    return this.#overrides.has(name) ||
-      this.#factories.has(name) ||
+    return this.#factories.has(name) ||
       (this.#parent?.has(name as any as never) ?? false);
   }
 
@@ -82,14 +81,6 @@ export class Store<TServices extends object>
   get<TName extends keyof TServices>(
     name: TName,
   ): TServices[TName] {
-    // Check for override first - highest priority
-    const overrideFactory = this.#overrides.get(name);
-    if (overrideFactory != null) {
-      const value = overrideFactory(this);
-      return value as any;
-    }
-
-    // Check memorized values next - but only if there's no override
     const entry = this.#memoizedValues.get(name);
     if (entry != null) {
       if (entry.promisify) {
@@ -145,17 +136,27 @@ export class Store<TServices extends object>
    * specifically for that request.
    */
   createChild(): StoreDefinition<TServices> {
-    return new StoreDefinition(EMPTY_MAP, this as any, EMPTY_MAP);
+    return new StoreDefinition(EMPTY_MAP, this as any);
+  }
+
+  static {
+    getFactoryEntryFromStore = (store, name) => {
+      let current: Store<object> | undefined = store;
+      while (current != null) {
+        const entry = current.#factories.get(name);
+        if (entry != null) {
+          return entry;
+        }
+        current = current.#parent;
+      }
+      return undefined;
+    };
   }
 }
 
 /** A definition of factory functions which can be used to create a store. */
 export class StoreDefinition<TServices extends object> {
   readonly #factories: ReadonlyMap<PropertyKey, FactoryEntry>;
-  readonly #overrides: ReadonlyMap<
-    PropertyKey,
-    (store: Store<any>) => unknown
-  >;
   readonly #parentStore: Store<object> | undefined;
 
   /** @ignore */
@@ -168,14 +169,12 @@ export class StoreDefinition<TServices extends object> {
       }
     >,
     parentStore: Store<object> | undefined,
-    overrides: ReadonlyMap<PropertyKey, (store: Store<any>) => unknown>,
   ) {
-    if (arguments.length !== 3) {
+    if (arguments.length !== 2) {
       throw new Error("Use the `defineStore` export instead.");
     }
     this.#factories = factories;
     this.#parentStore = parentStore;
-    this.#overrides = overrides;
   }
 
   /** Adds a service factory to the store definition at the provided key. */
@@ -202,23 +201,29 @@ export class StoreDefinition<TServices extends object> {
    * Overrides an existing service factory in the store definition.
    * This is useful for testing where you want to replace a service
    * with a mock or test implementation.
+   *
+   * @remarks Throws if the service is not defined. Preserves whether
+   * the overridden service is transient.
    */
   override<TName extends keyof TServices>(
     name: TName,
     value: (services: Store<TServices>) => TServices[TName],
   ): StoreDefinition<TServices> {
-    const overrides = new Map(this.#overrides);
-    overrides.set(name, value);
-    return new StoreDefinition(
-      this.#factories,
-      this.#parentStore,
-      overrides,
-    ) as any;
+    const existing = this.#factories.get(name) ??
+      (this.#parentStore != null
+        ? getFactoryEntryFromStore(this.#parentStore, name)
+        : undefined);
+    if (existing == null) {
+      throw new Error(`Service not defined: ${String(name)}`);
+    }
+    const factories = new Map(this.#factories);
+    factories.set(name, { factory: value, transient: existing.transient });
+    return new StoreDefinition<TServices>(factories, this.#parentStore);
   }
 
   /** Create the store. */
   finalize(): Store<TServices> {
-    return new Store(this.#factories, this.#parentStore, this.#overrides);
+    return new Store(this.#factories, this.#parentStore);
   }
 
   #add<TName extends string, TType>(
@@ -231,11 +236,7 @@ export class StoreDefinition<TServices extends object> {
     }
     const factories = new Map(this.#factories);
     factories.set(name, { factory: value, transient });
-    return new StoreDefinition(
-      factories,
-      this.#parentStore,
-      this.#overrides,
-    ) as any;
+    return new StoreDefinition(factories, this.#parentStore) as any;
   }
 }
 
@@ -264,7 +265,7 @@ export type GetServiceType<T, K extends GetStoreKeys<T>> = T extends
  * ```
  */
 export function defineStore(): StoreDefinition<object> {
-  return new StoreDefinition(EMPTY_MAP, undefined, EMPTY_MAP);
+  return new StoreDefinition(EMPTY_MAP, undefined);
 }
 
 const EMPTY_MAP: ReadonlyMap<PropertyKey, never> = new Map<
