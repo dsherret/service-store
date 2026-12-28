@@ -1106,3 +1106,243 @@ Deno.test("resolved async service is disposed by sync using and await using", as
     "Cannot dispose a container containing async disposables. Use `await using` instead of `using`.",
   );
 });
+
+Deno.test("circular dependencies throw a clear error and clean up state", async () => {
+  // direct self-cycle
+  let selfShouldCycle = true;
+  const selfStore = defineStore()
+    .add("a", (store): string => {
+      if (selfShouldCycle) {
+        return (store as Store<{ a: string }>).get("a");
+      }
+      return "ok";
+    })
+    .finalize();
+
+  assertThrows(
+    () => selfStore.get("a"),
+    Error,
+    "Circular dependency detected: a",
+  );
+  // sentinel is cleaned up on error so a later retry works
+  selfShouldCycle = false;
+  assertEquals(selfStore.get("a"), "ok");
+
+  // indirect cycle (a -> b -> c -> a)
+  let indirectShouldCycle = true;
+  const indirectStore = defineStore()
+    .add("a", (store): string => (store as Store<any>).get("b"))
+    .add("b", (store): string => (store as Store<any>).get("c"))
+    .add("c", (store): string => {
+      if (indirectShouldCycle) {
+        return store.get("a");
+      }
+      return "resolved";
+    })
+    .finalize();
+
+  assertThrows(
+    () => indirectStore.get("a"),
+    Error,
+    "Circular dependency detected: a",
+  );
+  indirectShouldCycle = false;
+  assertEquals(indirectStore.get("a"), "resolved");
+
+  // async circular dependency (re-entered before first await) rejects cleanly and recovers
+  let asyncShouldCycle = true;
+  const asyncCycleStore = defineStore()
+    .add(
+      "a",
+      async (store): Promise<string> =>
+        await (store as Store<{ b: Promise<string> }>).get("b"),
+    )
+    .add(
+      "b",
+      async (store): Promise<string> => {
+        if (asyncShouldCycle) {
+          return await store.get("a");
+        }
+        return "async-ok";
+      },
+    )
+    .finalize();
+
+  await assertRejects(
+    () => asyncCycleStore.get("a"),
+    Error,
+    "Circular dependency detected: a",
+  );
+  asyncShouldCycle = false;
+  assertEquals(await asyncCycleStore.get("a"), "async-ok");
+
+  // type-checked cycle via override on both memoized and transient services
+  const overrideCycleDef = defineStore()
+    .add("m", () => "orig")
+    .addTransient("t", () => "orig");
+  const memoizedOverrideCycle = overrideCycleDef
+    .override("m", (store) => store.get("m"))
+    .finalize();
+  assertThrows(
+    () => memoizedOverrideCycle.get("m"),
+    Error,
+    "Circular dependency detected: m",
+  );
+  const transientOverrideCycle = overrideCycleDef
+    .override("t", (store) => store.get("t"))
+    .finalize();
+  assertThrows(
+    () => transientOverrideCycle.get("t"),
+    Error,
+    "Circular dependency detected: t",
+  );
+
+  // mixed memoized -> transient -> memoized cycle
+  const mixedStore = defineStore()
+    .add("m", (store): string => (store as Store<any>).get("t"))
+    .addTransient("t", (store): string => store.get("m"))
+    .finalize();
+  assertThrows(
+    () => mixedStore.get("m"),
+    Error,
+    "Circular dependency detected: m",
+  );
+
+  // factory catching cycle error and returning fallback leaves store clean
+  const fallbackStore = defineStore()
+    .add("a", (store): string => {
+      try {
+        return (store as Store<any>).get("b");
+      } catch {
+        return "fallback-a";
+      }
+    })
+    .add("b", (store): string => `b(${store.get("a")})`)
+    .finalize();
+  assertEquals(fallbackStore.get("a"), "fallback-a");
+  assertEquals(fallbackStore.get("b"), "b(fallback-a)");
+
+  // symbol key formats cleanly in cycle error
+  const sym = Symbol("cycle");
+  const symStore = defineStore()
+    .add(sym as any, (store): unknown => store.get(sym as never))
+    .finalize();
+  assertThrows(
+    () => symStore.get(sym as never),
+    Error,
+    "Circular dependency detected: Symbol(cycle)",
+  );
+
+  // cross-store cycle (parent -> child -> parent)
+  const crossParent = defineStore()
+    .add("p", (): string => childRef.get("c"))
+    .finalize();
+  const childRef: Store<{ p: string; c: string }> = crossParent.createChild()
+    .add("c", (store): string => store.get("p"))
+    .finalize();
+  assertThrows(
+    () => childRef.get("p"),
+    Error,
+    "Circular dependency detected: p",
+  );
+});
+
+Deno.test("child override delegating to parent with same key does not false-positive", () => {
+  const parent = defineStore()
+    .add("svc", () => "base")
+    .finalize();
+
+  const child = parent.createChild()
+    .override("svc", () => `wrapped(${parent.get("svc")})`)
+    .finalize();
+
+  assertEquals(child.get("svc"), "wrapped(base)");
+  assertEquals(parent.get("svc"), "base");
+});
+
+Deno.test("parent store memoizes undefined across hierarchy", () => {
+  let parentCalls = 0;
+  let childCalls = 0;
+  const grandparent = defineStore()
+    .add("opt", () => {
+      parentCalls++;
+      return undefined;
+    })
+    .add("overridden", (): string | undefined => "base")
+    .finalize();
+
+  const parent = grandparent.createChild()
+    .override("overridden", () => {
+      childCalls++;
+      return undefined;
+    })
+    .finalize();
+
+  const child = parent.createChild().finalize();
+
+  assertStrictEquals(child.get("opt"), undefined);
+  assertStrictEquals(child.get("opt"), undefined);
+  assertEquals(parentCalls, 1);
+
+  assertStrictEquals(child.get("overridden"), undefined);
+  assertStrictEquals(child.get("overridden"), undefined);
+  assertEquals(childCalls, 1);
+});
+
+Deno.test("synchronous factory error cleans up state so retry succeeds", () => {
+  let attempts = 0;
+  const store = defineStore()
+    .add("flaky", () => {
+      attempts++;
+      if (attempts === 1) {
+        throw new Error("init failed");
+      }
+      return { ok: true };
+    })
+    .finalize();
+
+  assertThrows(() => store.get("flaky"), Error, "init failed");
+  const result = store.get("flaky");
+  assertEquals(result, { ok: true });
+  assertStrictEquals(store.get("flaky"), result);
+  assertEquals(attempts, 2);
+});
+
+Deno.test("deep parent-child hierarchy lookup and parent store binding", () => {
+  let rootFactoryStore: unknown;
+  let rootCalls = 0;
+  const root = defineStore()
+    .add("root", (store) => {
+      rootCalls++;
+      rootFactoryStore = store;
+      return { name: "root" };
+    })
+    .finalize();
+
+  let current: Store<any> = root;
+  for (let i = 0; i < 50; i++) {
+    const level = i;
+    current = current.createChild()
+      .add(`level_${level}`, () => level)
+      .finalize();
+  }
+
+  assert(current.has("root"));
+  assert(current.has("level_0"));
+  assert(current.has("level_49"));
+  assertEquals(current.has("missing"), false);
+
+  const rootVal = current.get("root");
+  assertEquals(rootVal, { name: "root" });
+  assertStrictEquals(rootFactoryStore, root);
+  assertStrictEquals(root.get("root"), rootVal);
+  assertEquals(rootCalls, 1);
+
+  assertEquals(current.get("level_0"), 0);
+  assertEquals(current.get("level_49"), 49);
+  assertThrows(
+    () => current.get("missing"),
+    Error,
+    "Store did not contain key: missing",
+  );
+});

@@ -9,6 +9,7 @@ export class Store<TServices extends object>
   implements Disposable, AsyncDisposable {
   readonly #memoizedValues = new Map<PropertyKey, unknown>();
   #resolvedAsyncValues?: Map<PropertyKey, unknown>;
+  #creating?: Set<PropertyKey>;
   readonly #factories: ReadonlyMap<PropertyKey, FactoryEntry>;
   readonly #parent?: Store<object>;
 
@@ -71,7 +72,8 @@ export class Store<TServices extends object>
   /** Gets if the store has a service with the provided name. */
   has<TName extends keyof TServices>(name: TName): boolean {
     return this.#factories.has(name) ||
-      (this.#parent?.has(name as any as never) ?? false);
+      (this.#parent != null &&
+        getFactoryEntryFromStore(this.#parent, name) != null);
   }
 
   /**
@@ -82,42 +84,17 @@ export class Store<TServices extends object>
   get<TName extends keyof TServices>(
     name: TName,
   ): TServices[TName] {
-    const memoized = this.#memoizedValues.get(name);
-    if (memoized !== undefined || this.#memoizedValues.has(name)) {
-      return memoized as any;
-    } else {
-      const factoryEntry = this.#factories.get(name);
-      if (factoryEntry == null) {
-        if (this.#parent?.has(name as any as never)) {
-          return this.#parent.get(name as any as never);
-        } else {
-          throw new Error(`Store did not contain key: ${String(name)}`);
-        }
+    if (this.#memoizedValues.size > 0) {
+      const memoized = this.#memoizedValues.get(name);
+      if (memoized !== undefined || this.#memoizedValues.has(name)) {
+        return memoized as any;
       }
-      const { factory, transient } = factoryEntry;
-      const value = factory(this);
-      if (transient) {
-        return value as any;
-      }
-      this.#memoizedValues.set(name, value);
-      if (value instanceof Promise) {
-        value.then(
-          (resolved) => {
-            if (this.#memoizedValues.get(name) === value) {
-              this.#resolvedAsyncValues ??= new Map();
-              this.#resolvedAsyncValues.set(name, resolved);
-            }
-          },
-          () => {
-            // remove the promise on error
-            if (this.#memoizedValues.get(name) === value) {
-              this.#memoizedValues.delete(name);
-            }
-          },
-        );
-      }
-      return value as any;
     }
+    const factoryEntry = this.#factories.get(name);
+    if (factoryEntry != null) {
+      return this.#createService(name, factoryEntry) as any;
+    }
+    return this.#getFromParent(name) as any;
   }
 
   /**
@@ -137,6 +114,60 @@ export class Store<TServices extends object>
    */
   createChild(): StoreDefinition<TServices> {
     return new StoreDefinition(EMPTY_MAP, this as any);
+  }
+
+  #getFromParent(name: PropertyKey): unknown {
+    let current = this.#parent;
+    while (current != null) {
+      if (current.#memoizedValues.size > 0) {
+        const memoized = current.#memoizedValues.get(name);
+        if (memoized !== undefined || current.#memoizedValues.has(name)) {
+          return memoized;
+        }
+      }
+      const factoryEntry = current.#factories.get(name);
+      if (factoryEntry != null) {
+        return current.#createService(name, factoryEntry);
+      }
+      current = current.#parent;
+    }
+    throw new Error(`Store did not contain key: ${String(name)}`);
+  }
+
+  #createService(name: PropertyKey, factoryEntry: FactoryEntry): unknown {
+    const creating = (this.#creating ??= new Set());
+    if (creating.has(name)) {
+      throw new Error(`Circular dependency detected: ${String(name)}`);
+    }
+    creating.add(name);
+    let value: unknown;
+    try {
+      const { factory } = factoryEntry;
+      value = factory(this);
+    } finally {
+      creating.delete(name);
+    }
+    if (factoryEntry.transient) {
+      return value;
+    }
+    this.#memoizedValues.set(name, value);
+    if (value instanceof Promise) {
+      value.then(
+        (resolved) => {
+          if (this.#memoizedValues.get(name) === value) {
+            this.#resolvedAsyncValues ??= new Map();
+            this.#resolvedAsyncValues.set(name, resolved);
+          }
+        },
+        () => {
+          // remove the promise on error
+          if (this.#memoizedValues.get(name) === value) {
+            this.#memoizedValues.delete(name);
+          }
+        },
+      );
+    }
+    return value;
   }
 
   static {
