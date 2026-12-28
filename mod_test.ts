@@ -311,10 +311,12 @@ Deno.test("override service - given original store and a store copy, expect orig
   assertEquals(originalCreatedTimes, 1);
   assertEquals(overrideCreatedTimes, 1);
 
-  // B service should use the overridden A
+  // B service should use the same memoized overridden A
   const overriddenB = overriddenStore.get("B");
   assertEquals(overriddenB.a.value, "overridden");
   assertEquals(overriddenB.a.type, "mock");
+  assertStrictEquals(overriddenB.a, overriddenA);
+  assertEquals(overrideCreatedTimes, 1);
 });
 
 Deno.test("override service in child store", () => {
@@ -659,6 +661,7 @@ Deno.test("addTransient does not mutate the factory function", () => {
 Deno.test("non-arrow factories are invoked with undefined this", () => {
   let addThis: unknown = "sentinel";
   let transientThis: unknown = "sentinel";
+  let overrideThis: unknown = "sentinel";
   const store = defineStore()
     .add("a", function (this: unknown) {
       addThis = this;
@@ -668,12 +671,19 @@ Deno.test("non-arrow factories are invoked with undefined this", () => {
       transientThis = this;
       return 2;
     })
+    .add("c", () => 3)
+    .override("c", function (this: unknown) {
+      overrideThis = this;
+      return 4;
+    })
     .finalize();
 
   assertEquals(store.get("a"), 1);
   assertEquals(store.get("b"), 2);
+  assertEquals(store.get("c"), 4);
   assertStrictEquals(addThis, undefined);
   assertStrictEquals(transientThis, undefined);
+  assertStrictEquals(overrideThis, undefined);
 });
 
 Deno.test("symbol keys format cleanly in error messages", () => {
@@ -691,4 +701,207 @@ Deno.test("symbol keys format cleanly in error messages", () => {
     Error,
     "Service already defined: Symbol(svc)",
   );
+});
+
+Deno.test("override memoizes, disposes, and deduplicates async overrides", async () => {
+  let syncDisposeCount = 0;
+  let asyncDisposeCount = 0;
+  let syncCreateCount = 0;
+  let asyncCreateCount = 0;
+
+  const def = defineStore()
+    .add("sync", () => ({
+      value: "orig",
+      [Symbol.dispose]() {},
+    }))
+    .add("async", () =>
+      Promise.resolve({
+        value: "orig",
+        [Symbol.asyncDispose]() {
+          return Promise.resolve();
+        },
+      }));
+
+  const overriddenDef = def
+    .override("sync", () => {
+      syncCreateCount++;
+      return {
+        value: "mock",
+        [Symbol.dispose]() {
+          syncDisposeCount++;
+        },
+      };
+    })
+    .override("async", async () => {
+      asyncCreateCount++;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      return {
+        value: "mock-async",
+        [Symbol.asyncDispose]() {
+          asyncDisposeCount++;
+          return Promise.resolve();
+        },
+      };
+    });
+
+  {
+    await using store = overriddenDef.finalize();
+    const s1 = store.get("sync");
+    const s2 = store.get("sync");
+    assertStrictEquals(s1, s2);
+    assertEquals(syncCreateCount, 1);
+
+    const p1 = store.get("async");
+    const p2 = store.get("async");
+    const [a1, a2] = await Promise.all([p1, p2]);
+    assertStrictEquals(a1, a2);
+    assertStrictEquals(await store.get("async"), a1);
+    assertEquals(asyncCreateCount, 1);
+  }
+
+  assertEquals(syncDisposeCount, 1);
+  assertEquals(asyncDisposeCount, 1);
+});
+
+Deno.test("async override evicts failed promise and retries", async () => {
+  let attempts = 0;
+  const store = defineStore()
+    .add("async", () => Promise.resolve("orig"))
+    .override("async", async () => {
+      attempts++;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (attempts === 1) {
+        throw new Error("override failed");
+      }
+      return "recovered";
+    })
+    .finalize();
+
+  const p1 = store.get("async");
+  const p2 = store.get("async");
+  await assertRejects(() => p1, Error, "override failed");
+  await assertRejects(() => p2, Error, "override failed");
+  assertEquals(await store.get("async"), "recovered");
+  assertEquals(attempts, 2);
+});
+
+Deno.test("override followed by add preserves override and rejects duplicates", () => {
+  const def = defineStore()
+    .add("a", () => "orig-a")
+    .add("prefix", () => "p:")
+    .override("a", (store) => `${store.get("prefix")}mock-a`)
+    .add("b", (store) => `b(${store.get("a")})`);
+
+  assertThrows(
+    () => def.add("a", () => "dup"),
+    Error,
+    "Service already defined: a",
+  );
+
+  const store = def.finalize();
+  assertEquals(store.get("a"), "p:mock-a");
+  assertEquals(store.get("b"), "b(p:mock-a)");
+
+  const childDef = store.createChild()
+    .override("a", () => "child-mock-a");
+  assertThrows(
+    () => childDef.add("a", () => "dup"),
+    Error,
+    "Service already defined: a",
+  );
+  assertEquals(childDef.finalize().get("a"), "child-mock-a");
+});
+
+Deno.test("override preserves transient behavior across root and child stores", () => {
+  let rootCount = 0;
+  let childCount = 0;
+
+  const rootDef = defineStore()
+    .addTransient("id", () => `orig-${++rootCount}`);
+
+  const overriddenRoot = rootDef
+    .override("id", () => `root-override-${++rootCount}`)
+    .finalize();
+
+  assertEquals(overriddenRoot.get("id"), "root-override-1");
+  assertEquals(overriddenRoot.get("id"), "root-override-2");
+
+  // verify multi-level child inheritance (grandparent -> parent -> child)
+  const grandparent = rootDef.finalize();
+  const parent = grandparent.createChild().finalize();
+  const child = parent.createChild()
+    .override("id", () => `child-override-${++childCount}`)
+    .finalize();
+
+  assertEquals(child.get("id"), "child-override-1");
+  assertEquals(child.get("id"), "child-override-2");
+
+  // chaining multiple overrides uses the latest factory and keeps transient
+  let chainedCount = 0;
+  const chained = rootDef
+    .override("id", () => "first")
+    .override("id", () => `second-${++chainedCount}`)
+    .finalize();
+  assertEquals(chained.get("id"), "second-1");
+  assertEquals(chained.get("id"), "second-2");
+});
+
+Deno.test("override throws when service is not defined", () => {
+  const def = defineStore().add("a", () => 1);
+  assertThrows(
+    () => def.override("missing" as never, () => 2 as never),
+    Error,
+    "Service not defined: missing",
+  );
+
+  const sym = Symbol("missing");
+  assertThrows(
+    () => def.override(sym as never, () => 2 as never),
+    Error,
+    "Service not defined: Symbol(missing)",
+  );
+
+  const childDef = def.finalize().createChild();
+  assertThrows(
+    () => childDef.override("missing" as never, () => 2 as never),
+    Error,
+    "Service not defined: missing",
+  );
+});
+
+Deno.test("child store disposes overridden parent service without disposing parent", () => {
+  let parentDisposed = 0;
+  let childDisposed = 0;
+
+  const parent = defineStore()
+    .add("db", () => ({
+      name: "parent",
+      [Symbol.dispose]() {
+        parentDisposed++;
+      },
+    }))
+    .finalize();
+
+  parent.get("db");
+
+  {
+    using child = parent.createChild()
+      .override("db", () => ({
+        name: "child",
+        [Symbol.dispose]() {
+          childDisposed++;
+        },
+      }))
+      .finalize();
+
+    const db1 = child.get("db");
+    const db2 = child.get("db");
+    assertStrictEquals(db1, db2);
+    assertEquals(db1.name, "child");
+  }
+
+  assertEquals(childDisposed, 1);
+  assertEquals(parentDisposed, 0);
+  parent[Symbol.dispose]();
+  assertEquals(parentDisposed, 1);
 });
