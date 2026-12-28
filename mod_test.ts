@@ -1,4 +1,10 @@
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+  assertThrows,
+} from "@std/assert";
 import {
   defineStore,
   type GetServiceType,
@@ -558,4 +564,131 @@ Deno.test("GetServiceType extracts service types", () => {
   assert(_dbTypeCheck);
   assert(_userServiceTypeCheck);
   assert(_counterTypeCheck);
+});
+
+Deno.test("Object.prototype property names work as service keys", () => {
+  const emptyStore = defineStore().finalize();
+  assertEquals(emptyStore.has("toString" as never), false);
+  assertEquals(emptyStore.has("constructor" as never), false);
+  assertEquals(emptyStore.has("hasOwnProperty" as never), false);
+  assertEquals(emptyStore.has("__proto__" as never), false);
+  assertThrows(
+    () => emptyStore.get("toString" as never),
+    Error,
+    "Store did not contain key: toString",
+  );
+
+  let toStringCalls = 0;
+  let protoCalls = 0;
+  const def = defineStore()
+    .add("toString", () => ({ id: ++toStringCalls }))
+    .add("constructor", () => "ctor-value")
+    .add("hasOwnProperty", () => "own-value")
+    .add("__proto__", () => ({ id: ++protoCalls }));
+
+  assertThrows(
+    () => def.add("toString", () => ({ id: 999 })),
+    Error,
+    "Service already defined: toString",
+  );
+
+  const store = def.finalize();
+
+  assert(store.has("toString"));
+  assert(store.has("constructor"));
+  assert(store.has("hasOwnProperty"));
+  assert(store.has("__proto__"));
+
+  const ts1 = store.get("toString");
+  const ts2 = store.get("toString");
+  assertStrictEquals(ts1, ts2);
+  assertEquals(toStringCalls, 1);
+
+  assertEquals(store.get("constructor"), "ctor-value");
+  assertEquals(store.get("hasOwnProperty"), "own-value");
+
+  const p1 = store.get("__proto__");
+  const p2 = store.get("__proto__");
+  assertStrictEquals(p1, p2);
+  assertEquals(protoCalls, 1);
+
+  const overridden = def.override("toString", () => ({ id: 42 })).finalize();
+  assertEquals(overridden.get("toString"), { id: 42 });
+
+  const child = store.createChild().finalize();
+  assert(child.has("toString"));
+  assertStrictEquals(child.get("toString"), ts1);
+});
+
+Deno.test("addTransient does not mutate the factory function", () => {
+  let count = 0;
+  const sharedFactory = Object.freeze(() => ({ id: ++count }));
+
+  const store = defineStore()
+    .addTransient("transientService", sharedFactory)
+    .add("memoizedService", sharedFactory)
+    .finalize();
+
+  const t1 = store.get("transientService");
+  const t2 = store.get("transientService");
+  assertEquals(t1.id, 1);
+  assertEquals(t2.id, 2);
+
+  const m1 = store.get("memoizedService");
+  const m2 = store.get("memoizedService");
+  assertEquals(m1.id, 3);
+  assertEquals(m2.id, 3);
+  assertStrictEquals(m1, m2);
+  assertEquals("transient" in sharedFactory, false);
+
+  // factory with a pre-existing transient property stays memoized with add()
+  let preMarkedCount = 0;
+  const preMarkedFactory = Object.assign(() => ({ id: ++preMarkedCount }), {
+    transient: true,
+  });
+  const preMarkedStore = defineStore()
+    .add("service", preMarkedFactory)
+    .finalize();
+  assertStrictEquals(
+    preMarkedStore.get("service"),
+    preMarkedStore.get("service"),
+  );
+  assertEquals(preMarkedCount, 1);
+});
+
+Deno.test("non-arrow factories are invoked with undefined this", () => {
+  let addThis: unknown = "sentinel";
+  let transientThis: unknown = "sentinel";
+  const store = defineStore()
+    .add("a", function (this: unknown) {
+      addThis = this;
+      return 1;
+    })
+    .addTransient("b", function (this: unknown) {
+      transientThis = this;
+      return 2;
+    })
+    .finalize();
+
+  assertEquals(store.get("a"), 1);
+  assertEquals(store.get("b"), 2);
+  assertStrictEquals(addThis, undefined);
+  assertStrictEquals(transientThis, undefined);
+});
+
+Deno.test("symbol keys format cleanly in error messages", () => {
+  const sym = Symbol("svc");
+  const emptyStore = defineStore().finalize();
+  assertThrows(
+    () => emptyStore.get(sym as never),
+    Error,
+    "Store did not contain key: Symbol(svc)",
+  );
+
+  const def = defineStore().add(sym as any, () => 1);
+  assertThrows(
+    () => def.add(sym as any, () => 2),
+    Error,
+    "Service already defined: Symbol(svc)",
+  );
 });
