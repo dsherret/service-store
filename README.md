@@ -76,7 +76,7 @@ Deno.serve(async (req) => {
   // finishes
   await using store = requestScopedDef.finalize();
   // do whatever to handle the request using the store here
-  return handleRequest(store, req);
+  return await handleRequest(store, req);
 });
 ```
 
@@ -85,8 +85,14 @@ Deno.serve(async (req) => {
 ```ts
 import { defineStore } from "...";
 
-// in the app, define the store that is used when the app runs.
-const appStore = defineStore()
+// in the app, create the store definition used when the app runs
+const appStoreDef = defineStore()
+  .add("dbPool", () => {
+    return new DatabasePool();
+  })
+  .add("imageCache", () => {
+    return new ImageCache();
+  })
   .add("db", async (store) => {
     const pool = store.get("dbPool");
     return await pool.getItem();
@@ -98,18 +104,18 @@ const appStore = defineStore()
     );
   });
 
-// in tests, reference the app store and override dependencies you want
-// replaced with mocks, stubs, or fakes.
+// in tests, reference the app store definition and override dependencies
+// with mocks, stubs, or fakes
 Deno.test("user service test", async () => {
-  const store = appStore
+  const store = appStoreDef
     // override the db service with a mock
     .override("db", () => {
-      return new MockDatabase();
+      return Promise.resolve(new MockDatabase());
     })
     .finalize();
 
-  // get instance of user service without overriding it. It will use the mock db.
-  const userService = store.get("userService");
+  // get instance of user service without overriding it; it will use the mock db
+  const userService = await store.get("userService");
   const user = await userService.getUser(1);
   assertEquals(user.id, 1);
   assertEquals(user.name, "Test User");
