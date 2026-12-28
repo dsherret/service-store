@@ -7,13 +7,8 @@ let getFactoryEntryFromStore: (
 /** A store which contains memoized instances. */
 export class Store<TServices extends object>
   implements Disposable, AsyncDisposable {
-  readonly #memoizedValues = new Map<
-    PropertyKey,
-    {
-      promisify?: true;
-      value: unknown;
-    }
-  >();
+  readonly #memoizedValues = new Map<PropertyKey, unknown>();
+  #resolvedAsyncValues?: Map<PropertyKey, unknown>;
   readonly #factories: ReadonlyMap<PropertyKey, FactoryEntry>;
   readonly #parent?: Store<object>;
 
@@ -39,7 +34,10 @@ export class Store<TServices extends object>
    * in the store (unless they're also disposable).
    */
   [Symbol.dispose]() {
-    for (const { value } of this.#memoizedValues.values() as Iterable<any>) {
+    for (const [key, rawValue] of this.#memoizedValues) {
+      const value: any = this.#resolvedAsyncValues?.has(key)
+        ? this.#resolvedAsyncValues.get(key)
+        : rawValue;
       if (value[Symbol.dispose] instanceof Function) {
         value[Symbol.dispose]();
       } else if (value[Symbol.asyncDispose] instanceof Function) {
@@ -56,7 +54,10 @@ export class Store<TServices extends object>
    */
   async [Symbol.asyncDispose]() {
     const pendingPromises = [];
-    for (const { value } of this.#memoizedValues.values() as Iterable<any>) {
+    for (const [key, rawValue] of this.#memoizedValues) {
+      const value: any = this.#resolvedAsyncValues?.has(key)
+        ? this.#resolvedAsyncValues.get(key)
+        : rawValue;
       // prefer async
       if (value[Symbol.asyncDispose] instanceof Function) {
         pendingPromises.push(value[Symbol.asyncDispose]());
@@ -81,13 +82,9 @@ export class Store<TServices extends object>
   get<TName extends keyof TServices>(
     name: TName,
   ): TServices[TName] {
-    const entry = this.#memoizedValues.get(name);
-    if (entry != null) {
-      if (entry.promisify) {
-        return Promise.resolve(entry.value) as any;
-      } else {
-        return entry.value as any;
-      }
+    const memoized = this.#memoizedValues.get(name);
+    if (memoized !== undefined || this.#memoizedValues.has(name)) {
+      return memoized as any;
     } else {
       const factoryEntry = this.#factories.get(name);
       if (factoryEntry == null) {
@@ -102,20 +99,23 @@ export class Store<TServices extends object>
       if (transient) {
         return value as any;
       }
+      this.#memoizedValues.set(name, value);
       if (value instanceof Promise) {
-        value.then((value) => {
-          this.#memoizedValues.set(name, {
-            promisify: true,
-            value,
-          });
-        }).catch((_err) => {
-          // remove the promise on error
-          this.#memoizedValues.delete(name);
-        });
+        value.then(
+          (resolved) => {
+            if (this.#memoizedValues.get(name) === value) {
+              this.#resolvedAsyncValues ??= new Map();
+              this.#resolvedAsyncValues.set(name, resolved);
+            }
+          },
+          () => {
+            // remove the promise on error
+            if (this.#memoizedValues.get(name) === value) {
+              this.#memoizedValues.delete(name);
+            }
+          },
+        );
       }
-      this.#memoizedValues.set(name, {
-        value,
-      });
       return value as any;
     }
   }

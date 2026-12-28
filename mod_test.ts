@@ -905,3 +905,204 @@ Deno.test("child store disposes overridden parent service without disposing pare
   parent[Symbol.dispose]();
   assertEquals(parentDisposed, 1);
 });
+
+Deno.test("async service returns identical memoized promise after resolution", async () => {
+  let calls = 0;
+  const store = defineStore()
+    .add("async", () => {
+      calls++;
+      return Promise.resolve({ value: 42 });
+    })
+    .finalize();
+
+  const p1 = store.get("async");
+  const p2 = store.get("async");
+  assertStrictEquals(p1, p2);
+  const v1 = await p1;
+  const p3 = store.get("async");
+  assertStrictEquals(p3, p1);
+  assertStrictEquals(await p3, v1);
+  assertEquals(calls, 1);
+
+  class CustomPromise<T> extends Promise<T> {}
+  const customStore = defineStore()
+    .add("custom", () => CustomPromise.resolve(123))
+    .finalize();
+  const cp1 = customStore.get("custom");
+  assert(cp1 instanceof CustomPromise);
+  assertEquals(await cp1, 123);
+  const cp2 = customStore.get("custom");
+  assertStrictEquals(cp2, cp1);
+  assert(cp2 instanceof CustomPromise);
+});
+
+Deno.test("async rejection evicts immediately so catch-block retry succeeds", async () => {
+  let syncRejectCalls = 0;
+  let asyncRejectCalls = 0;
+  const store = defineStore()
+    .add("syncReject", () => {
+      syncRejectCalls++;
+      if (syncRejectCalls === 1) {
+        return Promise.reject(new Error("boom-sync"));
+      }
+      return Promise.resolve("ok-sync");
+    })
+    .add("asyncReject", async () => {
+      asyncRejectCalls++;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (asyncRejectCalls === 1) {
+        throw new Error("boom-async");
+      }
+      return "ok-async";
+    })
+    .finalize();
+
+  let syncRetried: string | undefined;
+  try {
+    await store.get("syncReject");
+  } catch (err) {
+    assertEquals((err as Error).message, "boom-sync");
+    syncRetried = await store.get("syncReject");
+  }
+  assertEquals(syncRetried, "ok-sync");
+  assertEquals(syncRejectCalls, 2);
+
+  let asyncRetried: string | undefined;
+  try {
+    await store.get("asyncReject");
+  } catch (err) {
+    assertEquals((err as Error).message, "boom-async");
+    asyncRetried = await store.get("asyncReject");
+  }
+  assertEquals(asyncRetried, "ok-async");
+  assertEquals(asyncRejectCalls, 2);
+
+  // concurrent callers retrying on rejection share a single retry promise
+  let concurrentCalls = 0;
+  const concurrentStore = defineStore()
+    .add("svc", () => {
+      concurrentCalls++;
+      if (concurrentCalls === 1) {
+        return Promise.reject(new Error("boom-concurrent"));
+      }
+      return Promise.resolve({ id: concurrentCalls });
+    })
+    .finalize();
+
+  const p1 = concurrentStore.get("svc");
+  const p2 = concurrentStore.get("svc");
+  const [r1, r2] = await Promise.all([
+    p1.catch(() => concurrentStore.get("svc")),
+    p2.catch(() => concurrentStore.get("svc")),
+  ]);
+  assertStrictEquals(r1, r2);
+  assertEquals(r1.id, 2);
+  assertEquals(concurrentCalls, 2);
+});
+
+Deno.test("memoizes undefined and falsy values without re-running factory", () => {
+  let undefCalls = 0;
+  let nullCalls = 0;
+  let zeroCalls = 0;
+  let emptyCalls = 0;
+  let falseCalls = 0;
+
+  const store = defineStore()
+    .add("undef", () => {
+      undefCalls++;
+      return undefined;
+    })
+    .add("nil", () => {
+      nullCalls++;
+      return null;
+    })
+    .add("zero", () => {
+      zeroCalls++;
+      return 0;
+    })
+    .add("empty", () => {
+      emptyCalls++;
+      return "";
+    })
+    .add("bool", () => {
+      falseCalls++;
+      return false;
+    })
+    .finalize();
+
+  assertStrictEquals(store.get("undef"), undefined);
+  assertStrictEquals(store.get("undef"), undefined);
+  assertEquals(undefCalls, 1);
+
+  assertStrictEquals(store.get("nil"), null);
+  assertStrictEquals(store.get("nil"), null);
+  assertEquals(nullCalls, 1);
+
+  assertStrictEquals(store.get("zero"), 0);
+  assertStrictEquals(store.get("zero"), 0);
+  assertEquals(zeroCalls, 1);
+
+  assertStrictEquals(store.get("empty"), "");
+  assertStrictEquals(store.get("empty"), "");
+  assertEquals(emptyCalls, 1);
+
+  assertStrictEquals(store.get("bool"), false);
+  assertStrictEquals(store.get("bool"), false);
+  assertEquals(falseCalls, 1);
+});
+
+Deno.test("resolved async service is disposed by sync using and await using", async () => {
+  let syncDisposed = 0;
+  let asyncDisposed = 0;
+
+  {
+    using store = defineStore()
+      .add("syncDisposable", () =>
+        Promise.resolve({
+          [Symbol.dispose]() {
+            syncDisposed++;
+          },
+        }))
+      .finalize();
+    await store.get("syncDisposable");
+  }
+  assertEquals(syncDisposed, 1);
+
+  {
+    await using store = defineStore()
+      .add("asyncDisposable", () =>
+        Promise.resolve({
+          [Symbol.asyncDispose]() {
+            asyncDisposed++;
+            return Promise.resolve();
+          },
+        }))
+      .add("syncDisposableInAsync", () =>
+        Promise.resolve({
+          [Symbol.dispose]() {
+            syncDisposed++;
+          },
+        }))
+      .finalize();
+    await store.get("asyncDisposable");
+    await store.get("syncDisposableInAsync");
+  }
+  assertEquals(asyncDisposed, 1);
+  assertEquals(syncDisposed, 2);
+
+  await assertRejects(
+    async () => {
+      using store = defineStore()
+        .add("asyncOnly", () =>
+          Promise.resolve({
+            [Symbol.asyncDispose]() {
+              return Promise.resolve();
+            },
+          }))
+        .finalize();
+      await store.get("asyncOnly");
+    },
+    Error,
+    "Cannot dispose a container containing async disposables. Use `await using` instead of `using`.",
+  );
+});
