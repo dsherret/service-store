@@ -1346,3 +1346,717 @@ Deno.test("deep parent-child hierarchy lookup and parent store binding", () => {
     "Store did not contain key: missing",
   );
 });
+
+Deno.test("dispose handles null, undefined, primitives, NaN, and disposable functions", async () => {
+  let fnDisposed = 0;
+  let asyncFnDisposed = 0;
+  let nanCalls = 0;
+  const makeDef = () =>
+    defineStore()
+      .add("nil", () => null)
+      .add("undef", () => undefined)
+      .add("num", () => 42)
+      .add("nan", () => {
+        nanCalls++;
+        return NaN;
+      })
+      .add("big", () => 10n)
+      .add("str", () => "hello")
+      .add("bool", () => false)
+      .add("sym", () => Symbol("s"))
+      .add("nonFnDispose", () => ({
+        [Symbol.dispose]: "not-a-function",
+        [Symbol.asyncDispose]: 123,
+      }))
+      .add("asyncUndef", () => Promise.resolve(undefined))
+      .add("asyncNull", () => Promise.resolve(null))
+      .add("fn", () =>
+        Object.assign(() => {}, {
+          [Symbol.dispose]() {
+            fnDisposed++;
+          },
+        }));
+
+  const syncStore = makeDef().finalize();
+  syncStore.get("nil");
+  syncStore.get("undef");
+  syncStore.get("num");
+  syncStore.get("nan");
+  syncStore.get("big");
+  syncStore.get("str");
+  syncStore.get("bool");
+  syncStore.get("sym");
+  syncStore.get("nonFnDispose");
+  await syncStore.get("asyncUndef");
+  await syncStore.get("asyncNull");
+  syncStore.get("fn");
+  syncStore[Symbol.dispose]();
+  assertEquals(fnDisposed, 1);
+  // NaN was evicted during sync dispose
+  syncStore.get("nan");
+  assertEquals(nanCalls, 2);
+
+  const asyncStore = makeDef()
+    .add("asyncFn", () =>
+      Object.assign(() => {}, {
+        [Symbol.asyncDispose]() {
+          asyncFnDisposed++;
+          return Promise.resolve();
+        },
+      }))
+    .finalize();
+  asyncStore.get("nil");
+  asyncStore.get("undef");
+  asyncStore.get("num");
+  asyncStore.get("nan");
+  asyncStore.get("big");
+  asyncStore.get("str");
+  asyncStore.get("bool");
+  asyncStore.get("sym");
+  asyncStore.get("nonFnDispose");
+  await asyncStore.get("asyncUndef");
+  await asyncStore.get("asyncNull");
+  asyncStore.get("fn");
+  asyncStore.get("asyncFn");
+  await asyncStore[Symbol.asyncDispose]();
+  assertEquals(fnDisposed, 2);
+  assertEquals(asyncFnDisposed, 1);
+  // NaN was evicted during async dispose
+  asyncStore.get("nan");
+  assertEquals(nanCalls, 4);
+
+  // empty store disposal is a clean no-op
+  const empty = defineStore().finalize();
+  empty[Symbol.dispose]();
+  await empty[Symbol.asyncDispose]();
+});
+
+Deno.test("dispose runs in reverse dependency order for sync and async services", async () => {
+  const syncOrder: string[] = [];
+  {
+    using store = defineStore()
+      .add("db", () => ({
+        isOpen: true,
+        [Symbol.dispose]() {
+          syncOrder.push("db");
+          this.isOpen = false;
+        },
+      }))
+      .add("userService", (store) => {
+        const db = store.get("db");
+        return {
+          [Symbol.dispose]() {
+            // db must still be open and accessible while dependent disposes
+            assert(db.isOpen);
+            assertStrictEquals(store.get("db"), db);
+            syncOrder.push("userService");
+          },
+        };
+      })
+      .finalize();
+    // trigger transitive creation via dependent directly
+    store.get("userService");
+  }
+  assertEquals(syncOrder, ["userService", "db"]);
+
+  // numeric-string keys also follow reverse creation order
+  const numericOrder: string[] = [];
+  {
+    using store = defineStore()
+      .add("2", () => ({
+        [Symbol.dispose]() {
+          numericOrder.push("2");
+        },
+      }))
+      .add("0", () => ({
+        [Symbol.dispose]() {
+          numericOrder.push("0");
+        },
+      }))
+      .add("1", () => ({
+        [Symbol.dispose]() {
+          numericOrder.push("1");
+        },
+      }))
+      .finalize();
+    store.get("2");
+    store.get("0");
+    store.get("1");
+  }
+  assertEquals(numericOrder, ["1", "0", "2"]);
+
+  // async disposal awaits dependent completely before starting dependency disposal
+  const asyncOrder: string[] = [];
+  {
+    await using store = defineStore()
+      .add("db", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return {
+          async [Symbol.asyncDispose]() {
+            asyncOrder.push("db:start");
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            asyncOrder.push("db:end");
+          },
+        };
+      })
+      .add("userService", async (store) => {
+        // await before requesting dependency to verify completion ordering
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await store.get("db");
+        return {
+          async [Symbol.asyncDispose]() {
+            asyncOrder.push("userService:start");
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            asyncOrder.push("userService:end");
+          },
+        };
+      })
+      .finalize();
+    await store.get("userService");
+  }
+  assertEquals(asyncOrder, [
+    "userService:start",
+    "userService:end",
+    "db:start",
+    "db:end",
+  ]);
+});
+
+Deno.test("dispose continues disposing remaining services when errors occur", async () => {
+  // sync: single error still disposes other services
+  const syncDisposed: string[] = [];
+  assertThrows(
+    () => {
+      using store = defineStore()
+        .add("a", () => ({
+          [Symbol.dispose]() {
+            syncDisposed.push("a");
+          },
+        }))
+        .add("b", () => ({
+          [Symbol.dispose]() {
+            syncDisposed.push("b");
+            throw new Error("b failed");
+          },
+        }))
+        .add("c", () => ({
+          [Symbol.dispose]() {
+            syncDisposed.push("c");
+          },
+        }))
+        .finalize();
+      store.get("a");
+      store.get("b");
+      store.get("c");
+    },
+    Error,
+    "b failed",
+  );
+  assertEquals(syncDisposed, ["c", "b", "a"]);
+
+  // sync: multiple errors aggregate into AggregateError
+  const multiSyncDisposed: string[] = [];
+  const syncErr = assertThrows(
+    () => {
+      using store = defineStore()
+        .add("a", () => ({
+          [Symbol.dispose]() {
+            multiSyncDisposed.push("a");
+            throw new Error("a failed");
+          },
+        }))
+        .add("b", () => ({
+          [Symbol.dispose]() {
+            multiSyncDisposed.push("b");
+            throw new Error("b failed");
+          },
+        }))
+        .finalize();
+      store.get("a");
+      store.get("b");
+    },
+    AggregateError,
+  );
+  assertEquals(multiSyncDisposed, ["b", "a"]);
+  assertEquals(syncErr.errors.map((e: Error) => e.message), [
+    "b failed",
+    "a failed",
+  ]);
+
+  // sync dispose with async-only disposables still disposes sync ones and allows recovery
+  let syncCount = 0;
+  let asyncCount = 0;
+  const mixedStore = defineStore()
+    .add("sync", () => ({
+      [Symbol.dispose]() {
+        syncCount++;
+      },
+    }))
+    .add("async1", () => ({
+      [Symbol.asyncDispose]() {
+        asyncCount++;
+        return Promise.resolve();
+      },
+    }))
+    .add("async2", () => ({
+      [Symbol.asyncDispose]() {
+        asyncCount++;
+        return Promise.resolve();
+      },
+    }))
+    .finalize();
+  mixedStore.get("sync");
+  mixedStore.get("async1");
+  mixedStore.get("async2");
+
+  assertThrows(
+    () => mixedStore[Symbol.dispose](),
+    Error,
+    "Cannot dispose a container containing async disposables. Use `await using` instead of `using`.",
+  );
+  assertEquals(syncCount, 1);
+  assertEquals(asyncCount, 0);
+
+  // recovery disposes only the remaining async disposables
+  await mixedStore[Symbol.asyncDispose]();
+  assertEquals(syncCount, 1);
+  assertEquals(asyncCount, 2);
+
+  // sync dispose with both a throwing sync disposable and async-only disposable aggregates both and allows recovery
+  let recoveredAsync = 0;
+  const throwingMixed = defineStore()
+    .add("asyncOnly", () => ({
+      [Symbol.asyncDispose]() {
+        recoveredAsync++;
+        return Promise.resolve();
+      },
+    }))
+    .add("badSync", () => ({
+      [Symbol.dispose]() {
+        throw new Error("sync exploded");
+      },
+    }))
+    .finalize();
+  throwingMixed.get("asyncOnly");
+  throwingMixed.get("badSync");
+  const mixedErr = assertThrows(
+    () => throwingMixed[Symbol.dispose](),
+    AggregateError,
+  );
+  assertEquals(mixedErr.errors.map((e: Error) => e.message), [
+    "sync exploded",
+    "Cannot dispose a container containing async disposables. Use `await using` instead of `using`.",
+  ]);
+  await throwingMixed[Symbol.asyncDispose]();
+  assertEquals(recoveredAsync, 1);
+
+  // single error in async dispose is rethrown directly (not AggregateError)
+  const singleAsyncErr = await assertRejects(
+    async () => {
+      await using store = defineStore()
+        .add("a", () => ({
+          [Symbol.asyncDispose]() {
+            throw new Error("sync throw inside asyncDispose");
+          },
+        }))
+        .finalize();
+      store.get("a");
+    },
+    Error,
+    "sync throw inside asyncDispose",
+  );
+  assertEquals(singleAsyncErr instanceof AggregateError, false);
+
+  // getters are read once and throwing getters do not prevent remaining disposals
+  let syncGetterReads = 0;
+  let asyncGetterReads = 0;
+  const getterDisposed: string[] = [];
+  const syncGetterStore = defineStore()
+    .add("ok", () => ({
+      get [Symbol.dispose]() {
+        syncGetterReads++;
+        return () => {
+          getterDisposed.push("ok");
+        };
+      },
+    }))
+    .add("badGetter", () => ({
+      get [Symbol.dispose]() {
+        throw new Error("bad sync getter");
+      },
+    }))
+    .finalize();
+  syncGetterStore.get("ok");
+  syncGetterStore.get("badGetter");
+  assertThrows(
+    () => syncGetterStore[Symbol.dispose](),
+    Error,
+    "bad sync getter",
+  );
+  assertEquals(syncGetterReads, 1);
+  assertEquals(getterDisposed, ["ok"]);
+
+  const asyncGetterStore = defineStore()
+    .add("ok", () => ({
+      get [Symbol.asyncDispose]() {
+        asyncGetterReads++;
+        return () => {
+          getterDisposed.push("ok-async");
+          return Promise.resolve();
+        };
+      },
+    }))
+    .add("badGetter", () => ({
+      get [Symbol.asyncDispose]() {
+        throw new Error("bad async getter");
+      },
+    }))
+    .finalize();
+  asyncGetterStore.get("ok");
+  asyncGetterStore.get("badGetter");
+  await assertRejects(
+    () => asyncGetterStore[Symbol.asyncDispose](),
+    Error,
+    "bad async getter",
+  );
+  assertEquals(asyncGetterReads, 1);
+  assertEquals(getterDisposed, ["ok", "ok-async"]);
+
+  // async dispose continues when sync or async disposals throw
+  const asyncDisposed: string[] = [];
+  const asyncErr = await assertRejects(
+    async () => {
+      await using store = defineStore()
+        .add("a", () => ({
+          [Symbol.asyncDispose]() {
+            asyncDisposed.push("a");
+            return Promise.reject(new Error("a async failed"));
+          },
+        }))
+        .add("b", () => ({
+          [Symbol.dispose]() {
+            asyncDisposed.push("b");
+            throw new Error("b sync failed");
+          },
+        }))
+        .add("c", () => ({
+          [Symbol.asyncDispose]() {
+            asyncDisposed.push("c");
+            return Promise.resolve();
+          },
+        }))
+        .finalize();
+      store.get("a");
+      store.get("b");
+      store.get("c");
+    },
+    AggregateError,
+  );
+  assertEquals(asyncDisposed, ["c", "b", "a"]);
+  assertEquals(asyncErr.errors.map((e: Error) => e.message), [
+    "b sync failed",
+    "a async failed",
+  ]);
+});
+
+Deno.test("async dispose settles in-flight services and preserves LIFO order", async () => {
+  let disposed = 0;
+  let asyncDisposed = 0;
+  let otherDisposed = 0;
+  {
+    await using store = defineStore()
+      .add("inflight", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return {
+          [Symbol.dispose]() {
+            disposed++;
+          },
+        };
+      })
+      .add("inflightAsync", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return {
+          [Symbol.asyncDispose]() {
+            asyncDisposed++;
+            return Promise.resolve();
+          },
+        };
+      })
+      .add("failingInflight", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        throw new Error("factory failed");
+      })
+      .add("sync", () => ({
+        [Symbol.dispose]() {
+          otherDisposed++;
+        },
+      }))
+      .finalize();
+
+    // start async services without awaiting before scope exit
+    store.get("inflight");
+    store.get("inflightAsync");
+    store.get("failingInflight");
+    store.get("sync");
+  }
+  assertEquals(disposed, 1);
+  assertEquals(asyncDisposed, 1);
+  assertEquals(otherDisposed, 1);
+
+  // in-flight dependent whose dependency already resolved disposes dependent first
+  const order1: string[] = [];
+  {
+    await using store = defineStore()
+      .add("db", () =>
+        Promise.resolve({
+          isOpen: true,
+          [Symbol.dispose]() {
+            order1.push("db");
+            this.isOpen = false;
+          },
+        }))
+      .add("userService", async (store) => {
+        const db = await store.get("db");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert(db.isOpen);
+        return {
+          [Symbol.dispose]() {
+            assert(db.isOpen);
+            order1.push("userService");
+          },
+        };
+      })
+      .finalize();
+
+    store.get("userService");
+    // let db resolve while userService is still initializing
+    await store.get("db");
+  }
+  assertEquals(order1, ["userService", "db"]);
+
+  // in-flight service that lazily creates a dependency after disposal starts disposes both in LIFO order
+  const order2: string[] = [];
+  {
+    await using store = defineStore()
+      .add("db", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return {
+          [Symbol.dispose]() {
+            order2.push("db");
+          },
+        };
+      })
+      .add("userService", async (store) => {
+        // delay so disposal starts before db is even requested
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await store.get("db");
+        return {
+          [Symbol.dispose]() {
+            order2.push("userService");
+          },
+        };
+      })
+      .finalize();
+
+    store.get("userService");
+  }
+  assertEquals(order2, ["userService", "db"]);
+
+  // sync dispose errors on pending async service and allows recovery via async dispose
+  let pendingSyncDisposed = 0;
+  let pendingAsyncDisposed = 0;
+  const pendingStore = defineStore()
+    .add("sync", () => ({
+      [Symbol.dispose]() {
+        pendingSyncDisposed++;
+      },
+    }))
+    .add("pending", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return {
+        [Symbol.dispose]() {
+          pendingAsyncDisposed++;
+        },
+      };
+    })
+    .finalize();
+  pendingStore.get("sync");
+  pendingStore.get("pending");
+
+  assertThrows(
+    () => pendingStore[Symbol.dispose](),
+    Error,
+    "Cannot dispose a container containing pending async services. Use `await using` instead of `using`.",
+  );
+  assertEquals(pendingSyncDisposed, 1);
+  assertEquals(pendingAsyncDisposed, 0);
+
+  await pendingStore[Symbol.asyncDispose]();
+  assertEquals(pendingSyncDisposed, 1);
+  assertEquals(pendingAsyncDisposed, 1);
+});
+
+Deno.test("dispose is idempotent, guards re-entrancy, and coalesces concurrent async disposals", async () => {
+  let syncCount = 0;
+  const syncStore = defineStore()
+    .add("a", () => ({
+      [Symbol.dispose]() {
+        syncCount++;
+      },
+    }))
+    .finalize();
+  syncStore.get("a");
+  syncStore[Symbol.dispose]();
+  syncStore[Symbol.dispose]();
+  assertEquals(syncCount, 1);
+
+  // re-entrant sync dispose preserves LIFO order and rejects concurrent async dispose
+  const reentrantOrder: string[] = [];
+  let asyncDuringSyncErr: Error | undefined;
+  const reentrantStore = defineStore()
+    .add("db", () => ({
+      [Symbol.dispose]() {
+        reentrantOrder.push("db");
+      },
+    }))
+    .add("svc", (store) => {
+      store.get("db");
+      return {
+        [Symbol.dispose]() {
+          reentrantOrder.push("svc:start");
+          store[Symbol.dispose]();
+          store[Symbol.asyncDispose]().catch((err) => {
+            asyncDuringSyncErr = err;
+          });
+          reentrantOrder.push("svc:end");
+        },
+      };
+    })
+    .finalize();
+  reentrantStore.get("svc");
+  reentrantStore[Symbol.dispose]();
+  await Promise.resolve();
+  assertEquals(reentrantOrder, ["svc:start", "svc:end", "db"]);
+  assertEquals(
+    asyncDuringSyncErr?.message,
+    "Cannot asynchronously dispose a store while synchronous disposal is in progress.",
+  );
+
+  // re-entrant getter does not stack-overflow
+  let getterDisposeCalls = 0;
+  const reentrantGetterStore = defineStore()
+    .add("a", (store) => ({
+      get [Symbol.dispose]() {
+        store[Symbol.dispose]();
+        return () => {
+          getterDisposeCalls++;
+        };
+      },
+    }))
+    .finalize();
+  reentrantGetterStore.get("a");
+  reentrantGetterStore[Symbol.dispose]();
+  assertEquals(getterDisposeCalls, 1);
+
+  // concurrent async dispose calls coalesce and reject sync dispose while in progress
+  const order: string[] = [];
+  const asyncStore = defineStore()
+    .add("db", () => ({
+      async [Symbol.asyncDispose]() {
+        order.push("db:start");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        order.push("db:end");
+      },
+    }))
+    .add("svc", (store) => {
+      store.get("db");
+      return {
+        async [Symbol.asyncDispose]() {
+          order.push("svc:start");
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          order.push("svc:end");
+        },
+      };
+    })
+    .finalize();
+  asyncStore.get("svc");
+
+  const p1 = asyncStore[Symbol.asyncDispose]();
+  const p2 = asyncStore[Symbol.asyncDispose]();
+  assertStrictEquals(p1, p2);
+  assertThrows(
+    () => asyncStore[Symbol.dispose](),
+    Error,
+    "Cannot synchronously dispose a store while async disposal is in progress.",
+  );
+  await Promise.all([p1, p2]);
+  // subsequent call is a no-op
+  await asyncStore[Symbol.asyncDispose]();
+  assertEquals(order, ["svc:start", "svc:end", "db:start", "db:end"]);
+
+  // sync-only asyncDispose clears #disposePromise synchronously so same-tick reuse disposes
+  let sameTickDisposed = 0;
+  const sameTickStore = defineStore()
+    .add("a", () => ({
+      [Symbol.dispose]() {
+        sameTickDisposed++;
+      },
+    }))
+    .finalize();
+  sameTickStore.get("a");
+  const firstPromise = sameTickStore[Symbol.asyncDispose]();
+  sameTickStore.get("a");
+  const secondPromise = sameTickStore[Symbol.asyncDispose]();
+  await Promise.all([firstPromise, secondPromise]);
+  assertEquals(sameTickDisposed, 2);
+
+  // sync re-entrancy inside asyncDispose returns the active promise instead of double-disposing
+  const syncInAsyncOrder: string[] = [];
+  const syncInAsyncStore = defineStore()
+    .add("db", () => ({
+      [Symbol.dispose]() {
+        syncInAsyncOrder.push("db");
+      },
+    }))
+    .add("svc", (store) => {
+      store.get("db");
+      return {
+        [Symbol.dispose]() {
+          syncInAsyncOrder.push("svc:start");
+          // re-entrant call before any await sees active #disposePromise
+          store[Symbol.asyncDispose]();
+          syncInAsyncOrder.push("svc:end");
+        },
+      };
+    })
+    .finalize();
+  syncInAsyncStore.get("svc");
+  await syncInAsyncStore[Symbol.asyncDispose]();
+  assertEquals(syncInAsyncOrder, ["svc:start", "svc:end", "db"]);
+
+  // coalesced concurrent asyncDispose resets #disposePromise even after rejection
+  let failOnce = true;
+  let resetDisposed = 0;
+  const rejectingStore = defineStore()
+    .add("a", () => ({
+      async [Symbol.asyncDispose]() {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        resetDisposed++;
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("dispose failed");
+        }
+      },
+    }))
+    .finalize();
+  rejectingStore.get("a");
+  const rp1 = rejectingStore[Symbol.asyncDispose]();
+  const rp2 = rejectingStore[Symbol.asyncDispose]();
+  assertStrictEquals(rp1, rp2);
+  await assertRejects(() => rp1, Error, "dispose failed");
+  await assertRejects(() => rp2, Error, "dispose failed");
+  // reuse and dispose again succeeds
+  rejectingStore.get("a");
+  await rejectingStore[Symbol.asyncDispose]();
+  assertEquals(resetDisposed, 2);
+});
