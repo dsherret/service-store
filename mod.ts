@@ -10,6 +10,8 @@ export class Store<TServices extends object>
   readonly #memoizedValues = new Map<PropertyKey, unknown>();
   #resolvedAsyncValues?: Map<PropertyKey, unknown>;
   #creating?: Set<PropertyKey>;
+  #isSyncDisposing = false;
+  #disposePromise?: Promise<void>;
   readonly #factories: ReadonlyMap<PropertyKey, FactoryEntry>;
   readonly #parent?: Store<object>;
 
@@ -29,44 +31,131 @@ export class Store<TServices extends object>
   }
 
   /**
-   * Synchronously disposes all disposable services in the store.
+   * Synchronously disposes all disposable services in the store
+   * in reverse initialization order.
    *
-   * @remarks This will error if any async disposable services are
-   * in the store (unless they're also disposable).
+   * @remarks This will error if any async disposable services (unless
+   * they're also disposable) or pending async services are in the store.
    */
-  [Symbol.dispose]() {
-    for (const [key, rawValue] of this.#memoizedValues) {
-      const value: any = this.#resolvedAsyncValues?.has(key)
-        ? this.#resolvedAsyncValues.get(key)
-        : rawValue;
-      if (value[Symbol.dispose] instanceof Function) {
-        value[Symbol.dispose]();
-      } else if (value[Symbol.asyncDispose] instanceof Function) {
-        throw new Error(
-          "Cannot dispose a container containing async disposables. Use `await using` instead of `using`.",
-        );
+  [Symbol.dispose](): void {
+    if (this.#disposePromise != null) {
+      throw new Error(
+        "Cannot synchronously dispose a store while async disposal is in progress.",
+      );
+    }
+    if (this.#isSyncDisposing || this.#memoizedValues.size === 0) {
+      return;
+    }
+
+    this.#isSyncDisposing = true;
+    let errors: unknown[] | undefined;
+    let hasAsyncDisposable = false;
+    let hasPendingAsync = false;
+
+    try {
+      const entries = Array.from(this.#memoizedValues.entries());
+
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const [key, rawValue] = entries[i];
+        const current = this.#memoizedValues.get(key);
+        if (
+          !Object.is(current, rawValue) ||
+          (current === undefined && !this.#memoizedValues.has(key))
+        ) {
+          continue;
+        }
+
+        let value: unknown;
+        if (this.#resolvedAsyncValues?.has(key)) {
+          value = this.#resolvedAsyncValues.get(key);
+        } else if (rawValue instanceof Promise) {
+          hasPendingAsync = true;
+          continue;
+        } else {
+          value = rawValue;
+        }
+
+        if (isObjectOrFunction(value)) {
+          let syncDispose: unknown;
+          let asyncDispose: unknown;
+          try {
+            syncDispose = (value as any)[Symbol.dispose];
+            if (typeof syncDispose !== "function") {
+              asyncDispose = (value as any)[Symbol.asyncDispose];
+            }
+          } catch (err) {
+            this.#deleteMemoized(key);
+            (errors ??= []).push(err);
+            continue;
+          }
+
+          if (typeof syncDispose === "function") {
+            this.#deleteMemoized(key);
+            try {
+              syncDispose.call(value);
+            } catch (err) {
+              (errors ??= []).push(err);
+            }
+            continue;
+          } else if (typeof asyncDispose === "function") {
+            hasAsyncDisposable = true;
+            continue;
+          }
+        }
+
+        this.#deleteMemoized(key);
       }
+    } finally {
+      this.#isSyncDisposing = false;
+    }
+
+    if (hasAsyncDisposable) {
+      (errors ??= []).push(
+        new Error(
+          "Cannot dispose a container containing async disposables. Use `await using` instead of `using`.",
+        ),
+      );
+    }
+    if (hasPendingAsync) {
+      (errors ??= []).push(
+        new Error(
+          "Cannot dispose a container containing pending async services. Use `await using` instead of `using`.",
+        ),
+      );
+    }
+
+    if (errors != null) {
+      throwDisposalErrors(errors);
     }
   }
 
   /**
    * Asynchronously disposes all disposable and async disposable services
-   * in the store.
+   * in the store in reverse initialization order.
    */
-  async [Symbol.asyncDispose]() {
-    const pendingPromises = [];
-    for (const [key, rawValue] of this.#memoizedValues) {
-      const value: any = this.#resolvedAsyncValues?.has(key)
-        ? this.#resolvedAsyncValues.get(key)
-        : rawValue;
-      // prefer async
-      if (value[Symbol.asyncDispose] instanceof Function) {
-        pendingPromises.push(value[Symbol.asyncDispose]());
-      } else if (value[Symbol.dispose] instanceof Function) {
-        value[Symbol.dispose]();
-      }
+  [Symbol.asyncDispose](): Promise<void> {
+    if (this.#isSyncDisposing) {
+      return Promise.reject(
+        new Error(
+          "Cannot asynchronously dispose a store while synchronous disposal is in progress.",
+        ),
+      );
     }
-    await Promise.all(pendingPromises);
+    if (this.#disposePromise != null) {
+      return this.#disposePromise;
+    }
+    if (this.#memoizedValues.size === 0) {
+      return RESOLVED_VOID;
+    }
+    let resolve!: () => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    this.#disposePromise = promise;
+    this.#asyncDispose(promise).then(resolve, reject);
+    return promise;
   }
 
   /** Gets if the store has a service with the provided name. */
@@ -155,6 +244,11 @@ export class Store<TServices extends object>
       value.then(
         (resolved) => {
           if (this.#memoizedValues.get(name) === value) {
+            if (this.#memoizedValues.size > 1) {
+              // move to end so reverse disposal disposes dependents before dependencies
+              this.#memoizedValues.delete(name);
+              this.#memoizedValues.set(name, value);
+            }
             this.#resolvedAsyncValues ??= new Map();
             this.#resolvedAsyncValues.set(name, resolved);
           }
@@ -168,6 +262,79 @@ export class Store<TServices extends object>
       );
     }
     return value;
+  }
+
+  async #asyncDispose(promise: Promise<void>): Promise<void> {
+    try {
+      // settle all in-flight async services (and dependencies they start) first
+      // so completion order and resolved values are finalized before disposal
+      while (true) {
+        let pending: Promise<unknown>[] | undefined;
+        for (const [key, rawValue] of this.#memoizedValues) {
+          if (
+            rawValue instanceof Promise &&
+            !this.#resolvedAsyncValues?.has(key)
+          ) {
+            (pending ??= []).push(rawValue);
+          }
+        }
+        if (pending == null) {
+          break;
+        }
+        await Promise.allSettled(pending);
+      }
+
+      const entries = Array.from(this.#memoizedValues.entries());
+      let errors: unknown[] | undefined;
+
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const [key, rawValue] = entries[i];
+        const current = this.#memoizedValues.get(key);
+        if (
+          !Object.is(current, rawValue) ||
+          (current === undefined && !this.#memoizedValues.has(key))
+        ) {
+          continue;
+        }
+
+        const value = this.#resolvedAsyncValues?.has(key)
+          ? this.#resolvedAsyncValues.get(key)
+          : rawValue;
+        this.#deleteMemoized(key);
+
+        if (!isObjectOrFunction(value)) {
+          continue;
+        }
+
+        try {
+          // prefer async
+          const asyncDispose = (value as any)[Symbol.asyncDispose];
+          if (typeof asyncDispose === "function") {
+            await asyncDispose.call(value);
+          } else {
+            const syncDispose = (value as any)[Symbol.dispose];
+            if (typeof syncDispose === "function") {
+              syncDispose.call(value);
+            }
+          }
+        } catch (err) {
+          (errors ??= []).push(err);
+        }
+      }
+
+      if (errors != null) {
+        throwDisposalErrors(errors);
+      }
+    } finally {
+      if (this.#disposePromise === promise) {
+        this.#disposePromise = undefined;
+      }
+    }
+  }
+
+  #deleteMemoized(key: PropertyKey) {
+    this.#memoizedValues.delete(key);
+    this.#resolvedAsyncValues?.delete(key);
   }
 
   static {
@@ -303,8 +470,22 @@ const EMPTY_MAP: ReadonlyMap<PropertyKey, never> = new Map<
   PropertyKey,
   never
 >();
+const RESOLVED_VOID: Promise<void> = Promise.resolve();
 
 interface FactoryEntry {
   readonly factory: (store: Store<any>) => unknown;
   readonly transient: boolean;
+}
+
+function isObjectOrFunction(value: unknown): value is object {
+  return (typeof value === "object" && value !== null) ||
+    typeof value === "function";
+}
+
+function throwDisposalErrors(errors: unknown[]) {
+  if (errors.length === 1) {
+    throw errors[0];
+  } else if (errors.length > 1) {
+    throw new AggregateError(errors, "Errors occurred while disposing store.");
+  }
 }
